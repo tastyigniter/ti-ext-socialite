@@ -9,6 +9,7 @@ use Igniter\Socialite\Models\Settings;
 use Igniter\Socialite\SocialiteProviders\Apple;
 use Laravel\Socialite\AbstractUser;
 use Laravel\Socialite\Facades\Socialite;
+use Laravel\Socialite\Two\User;
 use Mockery;
 use ReflectionClass;
 
@@ -150,3 +151,15 @@ it('generates a client secret jwt from apple credentials', function(): void {
 
     expect($secret)->toMatch('/^[A-Za-z0-9\-_]+\.[A-Za-z0-9\-_]+\.[A-Za-z0-9\-_]+$/');
 });
+
+it('trusts the email address only when Apple verified it', function(array $raw, string $email, bool $expected): void {
+    $providerUser = (new User)->setRaw($raw)->map(['email' => $email]);
+
+    expect((new Apple('sign-in-with-apple'))->emailIsVerifiedByProvider($providerUser))->toBe($expected);
+})->with([
+    'verified (string claim)' => [['email' => 'john@example.com', 'email_verified' => 'true'], 'john@example.com', true],
+    'verified (bool claim)' => [['email' => 'john@example.com', 'email_verified' => true], 'john@example.com', true],
+    'not verified' => [['email' => 'john@example.com', 'email_verified' => 'false'], 'john@example.com', false],
+    'no verified claim' => [['email' => 'john@example.com'], 'john@example.com', false],
+    'email replaced' => [['email' => 'john@example.com', 'email_verified' => 'true'], 'victim@example.com', false],
+]);
