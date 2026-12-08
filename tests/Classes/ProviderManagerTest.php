@@ -180,10 +180,55 @@ it('runs entry point and redirects to provider', function(): void {
     expect($response->getTargetUrl())->toBe('http://redirect.url');
 });
 
+it('stores only success and error urls on this site when starting a sign-in', function(array $query, array $expected): void {
+    request()->merge($query);
+
+    $provider = Mockery::mock(BaseProvider::class)->makePartial();
+    $provider->shouldReceive('redirectToProvider')->andReturn(new RedirectResponse('http://redirect.url'));
+
+    $providerManager = Mockery::mock(ProviderManager::class)->makePartial();
+    $providerManager->shouldReceive('makeProvider')->andReturn($provider);
+    $providerManager->registerProvider(BaseProvider::class, ['code' => 'test']);
+
+    $providerManager->runEntryPoint('test', 'auth');
+
+    expect(session()->get('igniter_socialite_redirect'))->toBe($expected);
+})->with([
+    'paths' => [['success' => '/account', 'error' => '/login?x=1'], ['/account', '/login?x=1']],
+    'absolute urls on this site' => fn(): array => [
+        ['success' => url('/account'), 'error' => url('/login')],
+        [url('/account'), url('/login')],
+    ],
+    'external urls' => [['success' => 'https://evil.test/a', 'error' => '//evil.test/b'], ['/', '/login']],
+    'backslash trick and array' => [['success' => '/\\evil.test', 'error' => ['/login']], ['/', '/login']],
+    'missing' => [[], ['/', '/login']],
+]);
+
+it('ignores success and error urls in the callback request', function(string $path): void {
+    $response = $this->get($path.'?success=https://evil.test/a&error=https://evil.test/b');
+
+    $response->assertRedirect('http://localhost/login');
+})->with([
+    'callback of a provider' => ['/igniter/socialite/google/callback'],
+    'unknown provider' => ['/igniter/socialite/unknown/callback'],
+]);
+
+it('follows stored success and error urls only when they are on this site', function(): void {
+    session()->put('igniter_socialite_redirect', ['https://evil.test/a', '//evil.test/b']);
+
+    $this->get('/igniter/socialite/unknown/callback')
+        ->assertRedirect('http://localhost/login');
+
+    session()->put('igniter_socialite_redirect', ['/account', '/login?failed=1']);
+
+    $this->get('/igniter/socialite/unknown/callback')
+        ->assertRedirect('http://localhost/login?failed=1');
+});
+
 it('handles provider callback, creates user and returns redirect response', function(string $providerName): void {
     Event::fake();
 
-    request()->merge(['success' => 'account']);
+    session()->put('igniter_socialite_redirect', ['/account', '/login']);
     $order = Order::factory()->create(['customer_id' => null, 'email' => 'john@example.com']);
     $providerUser = Mockery::mock(AbstractUser::class);
     $providerUser->id = 1;
@@ -222,7 +267,7 @@ it('creates an unverified customer and sends a verification link when the provid
     Event::fake(['igniter.socialite.register', 'igniter.socialite.beforeLogin', 'igniter.socialite.login']);
     Mail::fake();
 
-    request()->merge(['success' => 'account', 'error' => 'login']);
+    session()->put('igniter_socialite_redirect', ['/account', '/login']);
     $order = Order::factory()->create(['customer_id' => null, 'email' => 'victim@example.com']);
     $providerUser = Mockery::mock(AbstractUser::class);
     $providerUser->id = 1;
@@ -259,7 +304,7 @@ it('handles provider callback, retrieves user and returns redirect response', fu
 
     $customer = Customer::factory()->create(['email' => 'john@example.com']);
 
-    request()->merge(['success' => 'account']);
+    session()->put('igniter_socialite_redirect', ['/account', '/login']);
     $providerUser = Mockery::mock(AbstractUser::class);
     $providerUser->id = 1;
     $providerUser->token = 'token';
@@ -289,7 +334,7 @@ it('verifies an unverified existing customer when the provider verified the emai
     ]);
     $order = Order::factory()->create(['customer_id' => null, 'email' => 'john@example.com']);
 
-    request()->merge(['success' => 'account']);
+    session()->put('igniter_socialite_redirect', ['/account', '/login']);
     $providerUser = Mockery::mock(AbstractUser::class);
     $providerUser->id = 1;
     $providerUser->token = 'token';
@@ -316,7 +361,7 @@ it('does not sign in to an existing customer when the provider did not verify th
 
     $customer = Customer::factory()->create(['email' => 'victim@example.com']);
 
-    request()->merge(['success' => 'account', 'error' => 'login']);
+    session()->put('igniter_socialite_redirect', ['/account', '/login']);
     $providerUser = Mockery::mock(AbstractUser::class);
     $providerUser->id = 'attacker-facebook-id';
     $providerUser->token = 'token';
@@ -351,7 +396,7 @@ it('signs in to the linked customer even after the customer changed their email'
         'user_id' => $customer->getKey(),
     ]);
 
-    request()->merge(['success' => 'account']);
+    session()->put('igniter_socialite_redirect', ['/account', '/login']);
     $providerUser = Mockery::mock(AbstractUser::class);
     $providerUser->id = 'linked-id';
     $providerUser->token = 'token';
@@ -411,7 +456,7 @@ it('throws exception provider class handleProviderCallback fails', function(): v
 
     $customer = Customer::factory()->create(['email' => 'john@example.com']);
 
-    request()->merge(['success' => 'account']);
+    session()->put('igniter_socialite_redirect', ['/account', '/login']);
     $providerUser = Mockery::mock(AbstractUser::class);
     $providerUser->id = 1;
     $providerUser->token = 'token';
@@ -506,7 +551,7 @@ it('uses the user returned by the register event', function(): void {
 
     Event::listen('igniter.socialite.register', fn(): Customer => $customer);
 
-    request()->merge(['success' => 'account']);
+    session()->put('igniter_socialite_redirect', ['/account', '/login']);
     $providerUser = Mockery::mock(AbstractUser::class);
     $providerUser->id = 1;
     $providerUser->token = 'token';

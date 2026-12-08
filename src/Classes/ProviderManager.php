@@ -37,6 +37,10 @@ class ProviderManager
 
     protected $resolveUserTypeCallbacks = [];
 
+    protected const string DEFAULT_SUCCESS_URL = '/';
+
+    protected const string DEFAULT_ERROR_URL = '/login';
+
     public function emailVerificationLink(string $code): string
     {
         $link = Event::dispatch('igniter.socialite.emailVerificationLink', [$code], true);
@@ -195,9 +199,7 @@ class ProviderManager
      */
     public function runEntryPoint($code, $action)
     {
-        [$successUrl, $errorUrl] = session()->get('igniter_socialite_redirect', ['/', '/login']);
-        $successUrl = request()->get('success', $successUrl);
-        $errorUrl = request()->get('error', $errorUrl);
+        [$successUrl, $errorUrl] = $this->getRedirectUrls();
 
         try {
             if (!$providerClassName = $this->resolveProvider($code)) {
@@ -207,6 +209,11 @@ class ProviderManager
             $providerClass = $this->makeProvider($providerClassName);
 
             if ($action === 'auth') {
+                // Only the sign-in link chooses where to return to, and only to a page on this site.
+                // The callback and errors use the stored targets, never the request.
+                $successUrl = safe_redirect_url(request()->get('success'), self::DEFAULT_SUCCESS_URL);
+                $errorUrl = safe_redirect_url(request()->get('error'), self::DEFAULT_ERROR_URL);
+
                 session()->put('igniter_socialite_redirect', [$successUrl, $errorUrl]);
 
                 event('igniter.socialite.beforeRedirect', [$providerClass]);
@@ -271,7 +278,7 @@ class ProviderManager
 
             flash()->overlay(lang('igniter.user::default.login.alert_account_activation'));
 
-            [, $errorUrl] = session()->get('igniter_socialite_redirect', ['/', '/login']);
+            [, $errorUrl] = $this->getRedirectUrls();
 
             return redirect()->to($errorUrl);
         }
@@ -288,6 +295,23 @@ class ProviderManager
         Event::dispatch('igniter.socialite.login', [$user], true);
 
         return null;
+    }
+
+    /**
+     * Returns the stored success and error URLs. They are checked again when read,
+     * so a target stored before this check existed cannot leave this site.
+     *
+     * @return array{0: string, 1: string}
+     */
+    protected function getRedirectUrls(): array
+    {
+        $urls = session()->get('igniter_socialite_redirect');
+        $urls = is_array($urls) ? array_values($urls) : [];
+
+        return [
+            safe_redirect_url($urls[0] ?? null, self::DEFAULT_SUCCESS_URL),
+            safe_redirect_url($urls[1] ?? null, self::DEFAULT_ERROR_URL),
+        ];
     }
 
     public function getProviderData()
