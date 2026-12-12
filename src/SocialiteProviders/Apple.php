@@ -83,6 +83,12 @@ class Apple extends BaseProvider
         return empty($providerUser->email);
     }
 
+    #[Override]
+    public function emailIsVerifiedByProvider($providerUser): bool
+    {
+        return $this->rawEmailIsVerified($providerUser, 'email_verified');
+    }
+
     public function generateClientSecret(): string
     {
         $now = CarbonImmutable::now();

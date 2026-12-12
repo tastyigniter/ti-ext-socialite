@@ -4,15 +4,20 @@ declare(strict_types=1);
 
 namespace Igniter\Socialite\Tests\Classes;
 
+use Igniter\Cart\Models\Order;
 use Igniter\Flame\Exception\SystemException;
 use Igniter\Socialite\Classes\BaseProvider;
 use Igniter\Socialite\Classes\ProviderManager;
 use Igniter\Socialite\Models\Provider;
 use Igniter\Socialite\Tests\Fixtures\TestProvider;
 use Igniter\System\Classes\ExtensionManager;
+use Igniter\System\Mail\AnonymousTemplateMailable;
+use Igniter\User\Facades\Auth;
 use Igniter\User\Models\Customer;
 use Illuminate\Support\Facades\Event;
+use Illuminate\Support\Facades\Mail;
 use Laravel\Socialite\AbstractUser;
+use Laravel\Socialite\Two\User;
 use Mockery;
 use ReflectionClass;
 use Symfony\Component\HttpFoundation\RedirectResponse;
@@ -175,10 +180,56 @@ it('runs entry point and redirects to provider', function(): void {
     expect($response->getTargetUrl())->toBe('http://redirect.url');
 });
 
+it('stores only success and error urls on this site when starting a sign-in', function(array $query, array $expected): void {
+    request()->merge($query);
+
+    $provider = Mockery::mock(BaseProvider::class)->makePartial();
+    $provider->shouldReceive('redirectToProvider')->andReturn(new RedirectResponse('http://redirect.url'));
+
+    $providerManager = Mockery::mock(ProviderManager::class)->makePartial();
+    $providerManager->shouldReceive('makeProvider')->andReturn($provider);
+    $providerManager->registerProvider(BaseProvider::class, ['code' => 'test']);
+
+    $providerManager->runEntryPoint('test', 'auth');
+
+    expect(session()->get('igniter_socialite_redirect'))->toBe($expected);
+})->with([
+    'paths' => [['success' => '/account', 'error' => '/login?x=1'], ['/account', '/login?x=1']],
+    'absolute urls on this site' => fn(): array => [
+        ['success' => url('/account'), 'error' => url('/login')],
+        [url('/account'), url('/login')],
+    ],
+    'external urls' => [['success' => 'https://evil.test/a', 'error' => '//evil.test/b'], ['/', '/login']],
+    'backslash trick and array' => [['success' => '/\\evil.test', 'error' => ['/login']], ['/', '/login']],
+    'missing' => [[], ['/', '/login']],
+]);
+
+it('ignores success and error urls in the callback request', function(string $path): void {
+    $response = $this->get($path.'?success=https://evil.test/a&error=https://evil.test/b');
+
+    $response->assertRedirect('http://localhost/login');
+})->with([
+    'callback of a provider' => ['/igniter/socialite/google/callback'],
+    'unknown provider' => ['/igniter/socialite/unknown/callback'],
+]);
+
+it('follows stored success and error urls only when they are on this site', function(): void {
+    session()->put('igniter_socialite_redirect', ['https://evil.test/a', '//evil.test/b']);
+
+    $this->get('/igniter/socialite/unknown/callback')
+        ->assertRedirect('http://localhost/login');
+
+    session()->put('igniter_socialite_redirect', ['/account', '/login?failed=1']);
+
+    $this->get('/igniter/socialite/unknown/callback')
+        ->assertRedirect('http://localhost/login?failed=1');
+});
+
 it('handles provider callback, creates user and returns redirect response', function(string $providerName): void {
     Event::fake();
 
-    request()->merge(['success' => 'account']);
+    session()->put('igniter_socialite_redirect', ['/account', '/login']);
+    $order = Order::factory()->create(['customer_id' => null, 'email' => 'john@example.com']);
     $providerUser = Mockery::mock(AbstractUser::class);
     $providerUser->id = 1;
     $providerUser->token = 'token';
@@ -189,6 +240,7 @@ it('handles provider callback, creates user and returns redirect response', func
     $provider = Mockery::mock(BaseProvider::class)->makePartial();
     $provider->shouldReceive('handleProviderCallback')->andReturn($providerUser);
     $provider->shouldReceive('getDriver')->andReturn($providerName);
+    $provider->shouldReceive('emailIsVerifiedByProvider')->andReturnTrue();
 
     $providerManager = Mockery::mock(ProviderManager::class)->makePartial();
     $providerManager->shouldReceive('makeProvider')->andReturn($provider);
@@ -197,6 +249,10 @@ it('handles provider callback, creates user and returns redirect response', func
     $response = $providerManager->runEntryPoint('test', 'callback');
 
     expect($response->getTargetUrl())->toBe('http://localhost/account');
+
+    $customer = Customer::query()->where('email', 'john@example.com')->firstOrFail();
+    expect($customer->hasVerifiedEmail())->toBeTrue()
+        ->and($order->fresh()->customer_id)->toBe($customer->getKey());
 
     Event::assertDispatched('igniter.socialite.register');
     Event::assertDispatched('igniter.socialite.beforeLogin');
@@ -207,12 +263,48 @@ it('handles provider callback, creates user and returns redirect response', func
     'sign-in-with-apple',
 ]);
 
+it('creates an unverified customer and sends a verification link when the provider did not verify the email', function(): void {
+    Event::fake(['igniter.socialite.register', 'igniter.socialite.beforeLogin', 'igniter.socialite.login']);
+    Mail::fake();
+
+    session()->put('igniter_socialite_redirect', ['/account', '/login']);
+    $order = Order::factory()->create(['customer_id' => null, 'email' => 'victim@example.com']);
+    $providerUser = Mockery::mock(AbstractUser::class);
+    $providerUser->id = 1;
+    $providerUser->token = 'token';
+    $providerUser->shouldReceive('getEmail')->andReturn('victim@example.com');
+    $providerUser->shouldReceive('getName')->andReturn('Eve');
+
+    $provider = Mockery::mock(BaseProvider::class)->makePartial();
+    $provider->shouldReceive('handleProviderCallback')->andReturn($providerUser);
+    $provider->shouldReceive('getDriver')->andReturn('twitter');
+
+    $providerManager = Mockery::mock(ProviderManager::class)->makePartial();
+    $providerManager->shouldReceive('makeProvider')->andReturn($provider);
+    $providerManager->registerProvider(BaseProvider::class, ['code' => 'test']);
+
+    $response = $providerManager->runEntryPoint('test', 'callback');
+
+    $customer = Customer::query()->where('email', 'victim@example.com')->firstOrFail();
+    expect($response->getTargetUrl())->toBe('http://localhost/login')
+        ->and($customer->hasVerifiedEmail())->toBeFalse()
+        ->and($customer->activation_code)->not->toBeNull()
+        ->and($order->fresh()->customer_id)->toBeNull()
+        ->and(Auth::customer())->toBeNull();
+
+    Mail::assertQueued(AnonymousTemplateMailable::class, fn($mail): bool => $mail->getTemplateCode() === 'igniter.user::mail.activation'
+        && str_starts_with($mail->viewData['account_activation_link'], page_url('account.register').'?code=')
+        && hash('sha256', str($mail->viewData['account_activation_link'])->after('?code=')->toString()) === $customer->activation_code);
+    Event::assertNotDispatched('igniter.socialite.beforeLogin');
+    Event::assertNotDispatched('igniter.socialite.login');
+});
+
 it('handles provider callback, retrieves user and returns redirect response', function(): void {
     Event::fake();
 
     $customer = Customer::factory()->create(['email' => 'john@example.com']);
 
-    request()->merge(['success' => 'account']);
+    session()->put('igniter_socialite_redirect', ['/account', '/login']);
     $providerUser = Mockery::mock(AbstractUser::class);
     $providerUser->id = 1;
     $providerUser->token = 'token';
@@ -222,6 +314,7 @@ it('handles provider callback, retrieves user and returns redirect response', fu
     $provider = Mockery::mock(BaseProvider::class)->makePartial();
     $provider->shouldReceive('handleProviderCallback')->andReturn($providerUser);
     $provider->shouldReceive('getDriver')->andReturn('test');
+    $provider->shouldReceive('emailIsVerifiedByProvider')->andReturnTrue();
 
     $providerManager = Mockery::mock(ProviderManager::class)->makePartial();
     $providerManager->shouldReceive('makeProvider')->andReturn($provider);
@@ -235,12 +328,135 @@ it('handles provider callback, retrieves user and returns redirect response', fu
     Event::assertDispatched('igniter.socialite.login');
 });
 
+it('verifies an unverified existing customer when the provider verified the email', function(): void {
+    $customer = Customer::factory()->create([
+        'email' => 'john@example.com', 'email_verified_at' => null, 'is_activated' => true, 'status' => true,
+    ]);
+    $order = Order::factory()->create(['customer_id' => null, 'email' => 'john@example.com']);
+
+    session()->put('igniter_socialite_redirect', ['/account', '/login']);
+    $providerUser = Mockery::mock(AbstractUser::class);
+    $providerUser->id = 1;
+    $providerUser->token = 'token';
+    $providerUser->shouldReceive('getEmail')->andReturn($customer->email);
+
+    $provider = Mockery::mock(BaseProvider::class)->makePartial();
+    $provider->shouldReceive('handleProviderCallback')->andReturn($providerUser);
+    $provider->shouldReceive('getDriver')->andReturn('google');
+    $provider->shouldReceive('emailIsVerifiedByProvider')->andReturnTrue();
+
+    $providerManager = Mockery::mock(ProviderManager::class)->makePartial();
+    $providerManager->shouldReceive('makeProvider')->andReturn($provider);
+    $providerManager->registerProvider(BaseProvider::class, ['code' => 'test']);
+
+    $providerManager->runEntryPoint('test', 'callback');
+
+    expect($customer->fresh()->hasVerifiedEmail())->toBeTrue()
+        ->and($order->fresh()->customer_id)->toBe($customer->getKey())
+        ->and(Auth::customer()?->getKey())->toBe($customer->getKey());
+});
+
+it('does not sign in to an existing customer when the provider did not verify the email', function(): void {
+    Event::fake(['igniter.socialite.beforeLogin', 'igniter.socialite.login']);
+
+    $customer = Customer::factory()->create(['email' => 'victim@example.com']);
+
+    session()->put('igniter_socialite_redirect', ['/account', '/login']);
+    $providerUser = Mockery::mock(AbstractUser::class);
+    $providerUser->id = 'attacker-facebook-id';
+    $providerUser->token = 'token';
+    $providerUser->shouldReceive('getEmail')->andReturn($customer->email);
+
+    $provider = Mockery::mock(BaseProvider::class)->makePartial();
+    $provider->shouldReceive('handleProviderCallback')->andReturn($providerUser);
+    $provider->shouldReceive('getDriver')->andReturn('facebook');
+
+    $providerManager = Mockery::mock(ProviderManager::class)->makePartial();
+    $providerManager->shouldReceive('makeProvider')->andReturn($provider);
+    $providerManager->registerProvider(BaseProvider::class, ['code' => 'test']);
+
+    $response = $providerManager->runEntryPoint('test', 'callback');
+
+    expect($response->getTargetUrl())->toBe('http://localhost/login')
+        ->and(Auth::customer())->toBeNull()
+        ->and(flash()->messages()->first())
+        ->level->toBe('danger')
+        ->message->toBe(lang('igniter.socialite::default.alert_email_exists'))
+        ->and(Provider::query()->where('provider_id', 'attacker-facebook-id')->value('user_id'))->toBeNull();
+
+    Event::assertNotDispatched('igniter.socialite.login');
+});
+
+it('signs in to the linked customer even after the customer changed their email', function(): void {
+    $customer = Customer::factory()->create(['email' => 'new@example.com', 'is_activated' => true, 'status' => true]);
+    Provider::create([
+        'user_type' => 'customers',
+        'provider' => 'facebook',
+        'provider_id' => 'linked-id',
+        'user_id' => $customer->getKey(),
+    ]);
+
+    session()->put('igniter_socialite_redirect', ['/account', '/login']);
+    $providerUser = Mockery::mock(AbstractUser::class);
+    $providerUser->id = 'linked-id';
+    $providerUser->token = 'token';
+    $providerUser->shouldReceive('getEmail')->andReturn('old@example.com');
+
+    $provider = Mockery::mock(BaseProvider::class)->makePartial();
+    $provider->shouldReceive('handleProviderCallback')->andReturn($providerUser);
+    $provider->shouldReceive('getDriver')->andReturn('facebook');
+
+    $providerManager = Mockery::mock(ProviderManager::class)->makePartial();
+    $providerManager->shouldReceive('makeProvider')->andReturn($provider);
+    $providerManager->registerProvider(BaseProvider::class, ['code' => 'test']);
+
+    $response = $providerManager->runEntryPoint('test', 'callback');
+
+    expect($response->getTargetUrl())->toBe('http://localhost/account')
+        ->and(Auth::customer()?->getKey())->toBe($customer->getKey())
+        ->and(Customer::query()->where('email', 'old@example.com')->exists())->toBeFalse();
+});
+
+it('does not trust an email address typed on the confirm email page', function(): void {
+    Mail::fake();
+
+    $order = Order::factory()->create(['customer_id' => null, 'email' => 'victim@example.com']);
+    $providerUser = (new User)->setRaw(['email' => 'john@example.com', 'email_verified' => true])
+        ->map(['id' => 'typed-id', 'email' => 'victim@example.com', 'name' => 'Eve']);
+    $provider = Provider::create(['user_type' => 'customers', 'provider' => 'twitter', 'provider_id' => 'typed-id']);
+
+    session()->put('igniter_socialite_redirect', ['/account', '/login']);
+    session()->put('igniter_socialite_provider', (object)[
+        'id' => $provider->getKey(),
+        'user' => $providerUser,
+        'verifiedEmail' => 'john@example.com',
+    ]);
+
+    $response = (new ProviderManager)->completeCallback();
+
+    $customer = Customer::query()->where('email', 'victim@example.com')->firstOrFail();
+    expect($response->getTargetUrl())->toBe('http://localhost/login')
+        ->and($customer->hasVerifiedEmail())->toBeFalse()
+        ->and($order->fresh()->customer_id)->toBeNull()
+        ->and(Auth::customer())->toBeNull();
+});
+
+it('builds the email verification link for the register page', function(): void {
+    expect((new ProviderManager)->emailVerificationLink('abc'))->toBe(page_url('account.register').'?code=abc');
+});
+
+it('lets a theme build the email verification link', function(): void {
+    Event::listen('igniter.socialite.emailVerificationLink', fn(string $code): string => 'https://example.test/verify?code='.$code);
+
+    expect((new ProviderManager)->emailVerificationLink('abc'))->toBe('https://example.test/verify?code=abc');
+});
+
 it('throws exception provider class handleProviderCallback fails', function(): void {
     Event::fake();
 
     $customer = Customer::factory()->create(['email' => 'john@example.com']);
 
-    request()->merge(['success' => 'account']);
+    session()->put('igniter_socialite_redirect', ['/account', '/login']);
     $providerUser = Mockery::mock(AbstractUser::class);
     $providerUser->id = 1;
     $providerUser->token = 'token';
@@ -319,7 +535,11 @@ it('bails when beforeLogin event halts flow', function(): void {
     ]);
 
     $providerManager = new ProviderManager;
-    session()->put('igniter_socialite_provider', (object)['id' => $provider->id, 'user' => $providerUser]);
+    session()->put('igniter_socialite_provider', (object)[
+        'id' => $provider->id,
+        'user' => $providerUser,
+        'verifiedEmail' => 'john@example.com',
+    ]);
 
     $response = $providerManager->completeCallback();
 
@@ -331,7 +551,7 @@ it('uses the user returned by the register event', function(): void {
 
     Event::listen('igniter.socialite.register', fn(): Customer => $customer);
 
-    request()->merge(['success' => 'account']);
+    session()->put('igniter_socialite_redirect', ['/account', '/login']);
     $providerUser = Mockery::mock(AbstractUser::class);
     $providerUser->id = 1;
     $providerUser->token = 'token';

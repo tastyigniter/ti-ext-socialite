@@ -8,6 +8,7 @@ use Igniter\Admin\Widgets\Form;
 use Igniter\Socialite\Models\Settings;
 use Illuminate\Support\Facades\Log;
 use Illuminate\Support\Facades\URL;
+use Laravel\Socialite\AbstractUser;
 use Laravel\Socialite\Contracts\User as SocialiteUser;
 use Laravel\Socialite\Facades\Socialite;
 use Laravel\Socialite\Two\InvalidStateException;
@@ -95,6 +96,40 @@ abstract class BaseProvider
 
     public function shouldConfirmEmail($providerUser)
     {
+        return false;
+    }
+
+    public function emailIsVerifiedByProvider($providerUser): bool
+    {
+        return false;
+    }
+
+    /**
+     * True when the raw provider data states that the given email address
+     * was verified, and it is the same email address the user signs in with.
+     */
+    protected function rawEmailIsVerified($providerUser, string ...$verifiedKeys): bool
+    {
+        if (!$providerUser instanceof AbstractUser) {
+            return false;
+        }
+
+        $email = $providerUser->getEmail();
+        $raw = $providerUser->getRaw();
+        if (!is_string($email) || $email === '' || !is_string($raw['email'] ?? null)) {
+            return false;
+        }
+
+        if (strcasecmp($raw['email'], $email) !== 0) {
+            return false;
+        }
+
+        foreach ($verifiedKeys as $key) {
+            if (array_key_exists($key, $raw)) {
+                return filter_var($raw[$key], FILTER_VALIDATE_BOOLEAN);
+            }
+        }
+
         return false;
     }
 

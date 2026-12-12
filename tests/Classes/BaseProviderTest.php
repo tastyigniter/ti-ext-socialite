@@ -11,6 +11,7 @@ use Igniter\Socialite\Models\Settings;
 use Illuminate\Support\Facades\Log;
 use Illuminate\Support\Facades\URL;
 use Laravel\Socialite\AbstractUser;
+use Laravel\Socialite\Contracts\User as SocialiteUser;
 use Laravel\Socialite\Facades\Socialite;
 use Laravel\Socialite\Two\InvalidStateException;
 use Mockery;
@@ -87,6 +88,15 @@ it('handles provider exception correctly', function(): void {
     $provider->handleProviderException($exception);
 
     expect(flash()->messages()->first())->level->toBe('danger')->message->not->toBeEmpty();
+});
+
+it('does not trust the email when the provider user is not a Socialite user', function(): void {
+    $providerUser = Mockery::mock(SocialiteUser::class);
+
+    $isVerified = (fn($user): bool => $this->rawEmailIsVerified($user, 'email_verified'))
+        ->call($this->provider, $providerUser);
+
+    expect($isVerified)->toBeFalse();
 });
 
 it('extends config correctly', function(): void {

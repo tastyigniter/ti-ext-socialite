@@ -5,10 +5,12 @@ declare(strict_types=1);
 namespace Igniter\Socialite\Classes;
 
 use Exception;
+use Igniter\Flame\Exception\ApplicationException;
 use Igniter\Flame\Exception\SystemException;
 use Igniter\Socialite\Models\Provider;
 use Igniter\System\Classes\ExtensionManager;
 use Igniter\User\Facades\Auth;
+use Igniter\User\Models\Customer;
 use Igniter\User\Models\CustomerGroup;
 use Illuminate\Support\Facades\Event;
 use Illuminate\Support\Str;
@@ -34,6 +36,19 @@ class ProviderManager
     protected $providerHints;
 
     protected $resolveUserTypeCallbacks = [];
+
+    protected const string DEFAULT_SUCCESS_URL = '/';
+
+    protected const string DEFAULT_ERROR_URL = '/login';
+
+    public function emailVerificationLink(string $code): string
+    {
+        $link = Event::dispatch('igniter.socialite.emailVerificationLink', [$code], true);
+
+        return is_string($link) && $link !== ''
+            ? $link
+            : page_url('account.register').'?code='.$code;
+    }
 
     /**
      * Returns a single provider information
@@ -184,9 +199,7 @@ class ProviderManager
      */
     public function runEntryPoint($code, $action)
     {
-        [$successUrl, $errorUrl] = session()->get('igniter_socialite_redirect', ['/', '/login']);
-        $successUrl = request()->get('success', $successUrl);
-        $errorUrl = request()->get('error', $errorUrl);
+        [$successUrl, $errorUrl] = $this->getRedirectUrls();
 
         try {
             if (!$providerClassName = $this->resolveProvider($code)) {
@@ -196,6 +209,11 @@ class ProviderManager
             $providerClass = $this->makeProvider($providerClassName);
 
             if ($action === 'auth') {
+                // Only the sign-in link chooses where to return to, and only to a page on this site.
+                // The callback and errors use the stored targets, never the request.
+                $successUrl = safe_redirect_url(request()->get('success'), self::DEFAULT_SUCCESS_URL);
+                $errorUrl = safe_redirect_url(request()->get('error'), self::DEFAULT_ERROR_URL);
+
                 session()->put('igniter_socialite_redirect', [$successUrl, $errorUrl]);
 
                 event('igniter.socialite.beforeRedirect', [$providerClass]);
@@ -243,9 +261,27 @@ class ProviderManager
             return null;
         }
 
-        $user = $this->createOrUpdateUser($providerUser, $provider);
+        // The provider verified this email address only when it is the one stored
+        // at callback time. An address typed on the confirm email page is not.
+        $verifiedEmail = $providerData->verifiedEmail ?? null;
+        $emailVerified = is_string($verifiedEmail) && $verifiedEmail !== ''
+            && strcasecmp($verifiedEmail, (string)$providerUser->getEmail()) === 0;
+
+        $user = $this->createOrUpdateUser($providerUser, $provider, $emailVerified);
 
         $provider->applyUser($user)->save();
+
+        // A new account whose email address was not verified by the provider must
+        // be verified with the emailed link before the customer can sign in.
+        if ($user instanceof Customer && !$user->hasVerifiedEmail() && $user->wasRecentlyCreated) {
+            $user->sendEmailVerification(fn(string $code): string => $this->emailVerificationLink($code));
+
+            flash()->overlay(lang('igniter.user::default.login.alert_account_activation'));
+
+            [, $errorUrl] = $this->getRedirectUrls();
+
+            return redirect()->to($errorUrl);
+        }
 
         // Support custom login handling
         /** @var null|RedirectResponse $result */
@@ -259,6 +295,23 @@ class ProviderManager
         Event::dispatch('igniter.socialite.login', [$user], true);
 
         return null;
+    }
+
+    /**
+     * Returns the stored success and error URLs. They are checked again when read,
+     * so a target stored before this check existed cannot leave this site.
+     *
+     * @return array{0: string, 1: string}
+     */
+    protected function getRedirectUrls(): array
+    {
+        $urls = session()->get('igniter_socialite_redirect');
+        $urls = is_array($urls) ? array_values($urls) : [];
+
+        return [
+            safe_redirect_url($urls[0] ?? null, self::DEFAULT_SUCCESS_URL),
+            safe_redirect_url($urls[1] ?? null, self::DEFAULT_ERROR_URL),
+        ];
     }
 
     public function getProviderData()
@@ -289,6 +342,9 @@ class ProviderManager
             $this->setProviderData((object)[
                 'id' => $provider->getKey(),
                 'user' => $providerUser,
+                'verifiedEmail' => $providerClass->emailIsVerifiedByProvider($providerUser)
+                    ? $providerUser->getEmail()
+                    : null,
             ]);
 
             if ($providerClass->shouldConfirmEmail($providerUser)) {
@@ -303,9 +359,23 @@ class ProviderManager
         return null;
     }
 
-    protected function createOrUpdateUser(ProviderUser $providerUser, Provider $provider)
+    protected function createOrUpdateUser(ProviderUser $providerUser, Provider $provider, bool $emailVerified = false)
     {
+        // A provider account that is already linked signs in to the linked customer,
+        // even when the customer has changed their email address since.
+        if ($provider->user_id && ($user = Auth::getProvider()->retrieveById($provider->user_id))) {
+            return $user;
+        }
+
         if ($user = Auth::getByCredentials(['email' => $providerUser->getEmail()])) {
+            // Only link to an existing account when the provider verified the email
+            // address, otherwise anyone could take over an account by its email address.
+            throw_unless($emailVerified, new ApplicationException(lang('igniter.socialite::default.alert_email_exists')));
+
+            if (!$user->hasVerifiedEmail()) {
+                $user->markEmailAsVerified();
+            }
+
             return $user;
         }
 
@@ -333,7 +403,12 @@ class ProviderManager
         }
 
         if (!$user = Event::dispatch('igniter.socialite.register', [$providerUser, $provider], true)) {
-            return Auth::getProvider()->register($data, true);
+            $user = Auth::getProvider()->register($data, true);
+
+            // The new customer is unverified unless the provider verified the email address.
+            if ($emailVerified && $user instanceof Customer) {
+                $user->markEmailAsVerified();
+            }
         }
 
         return $user;

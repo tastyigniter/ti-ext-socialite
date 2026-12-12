@@ -67,4 +67,10 @@ class Google extends BaseProvider
     {
         return !strlen((string)$providerUser->email);
     }
+
+    #[Override]
+    public function emailIsVerifiedByProvider($providerUser): bool
+    {
+        return $this->rawEmailIsVerified($providerUser, 'email_verified', 'verified_email');
+    }
 }
