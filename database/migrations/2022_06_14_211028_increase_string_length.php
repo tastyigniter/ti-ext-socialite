@@ -19,6 +19,4 @@ return new class extends Migration
             $table->string('user_type', 255)->change();
         });
     }
-
-    public function down(): void {}
 };
