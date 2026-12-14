@@ -555,7 +555,7 @@ it('throws exception when unknown socialite provider is used', function(): void 
     $providerManager->runEntryPoint('unknown', 'auth');
 
     expect(flash()->messages()->first())->level->toBe('danger')
-        ->message->toBe('Unknown socialite provider: .');
+        ->message->toBe('Unknown socialite provider: unknown.');
 });
 
 it('bails when provider user is not in session', function(): void {

@@ -204,7 +204,7 @@ class ProviderManager
 
         try {
             if (!$providerClassName = $this->resolveProvider($code)) {
-                throw new LogicException(sprintf('Unknown socialite provider: %s.', $providerClassName));
+                throw new LogicException(sprintf('Unknown socialite provider: %s.', $code));
             }
 
             $providerClass = $this->makeProvider($providerClassName);
