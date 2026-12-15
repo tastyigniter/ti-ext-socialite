@@ -5,6 +5,7 @@ declare(strict_types=1);
 namespace Igniter\Socialite;
 
 use Igniter\Socialite\Classes\ProviderManager;
+use Igniter\Socialite\Models\Provider;
 use Igniter\Socialite\Models\Settings;
 use Igniter\Socialite\SocialiteProviders\Apple;
 use Igniter\Socialite\SocialiteProviders\Facebook;
@@ -12,8 +13,10 @@ use Igniter\Socialite\SocialiteProviders\Google;
 use Igniter\Socialite\SocialiteProviders\Twitter;
 use Igniter\Socialite\Subscribers\SettingsSubscriber;
 use Igniter\System\Classes\BaseExtension;
+use Igniter\User\Models\Customer;
 use Illuminate\Foundation\AliasLoader;
 use Illuminate\Foundation\Http\Middleware\VerifyCsrfToken;
+use Illuminate\Support\Facades\Event;
 use Laravel\Socialite\Facades\Socialite;
 use Laravel\Socialite\SocialiteServiceProvider;
 use Override;
@@ -44,6 +47,14 @@ class Extension extends BaseExtension
         VerifyCsrfToken::except([
             'igniter/socialite/sign-in-with-apple/callback',
         ]);
+
+        // A password reset on an unverified account proves the email owner is now in
+        // control; social sign-ins linked before that were not proven to be theirs.
+        Event::listen('igniter.user.customerPasswordReset', function(Customer $customer, bool $wasVerified): void {
+            if (!$wasVerified) {
+                Provider::query()->whereUser($customer)->delete();
+            }
+        });
     }
 
     #[Override]

@@ -9,6 +9,7 @@ use Igniter\Flame\Exception\ApplicationException;
 use Igniter\Flame\Exception\SystemException;
 use Igniter\Socialite\Models\Provider;
 use Igniter\System\Classes\ExtensionManager;
+use Igniter\User\Actions\RegisterCustomer;
 use Igniter\User\Facades\Auth;
 use Igniter\User\Models\Customer;
 use Igniter\User\Models\CustomerGroup;
@@ -203,7 +204,7 @@ class ProviderManager
 
         try {
             if (!$providerClassName = $this->resolveProvider($code)) {
-                throw new LogicException(sprintf('Unknown socialite provider: %s.', $providerClassName));
+                throw new LogicException(sprintf('Unknown socialite provider: %s.', $code));
             }
 
             $providerClass = $this->makeProvider($providerClassName);
@@ -373,7 +374,7 @@ class ProviderManager
             throw_unless($emailVerified, new ApplicationException(lang('igniter.socialite::default.alert_email_exists')));
 
             if (!$user->hasVerifiedEmail()) {
-                $user->markEmailAsVerified();
+                $this->takeOverUnverifiedCustomer($user, $provider);
             }
 
             return $user;
@@ -408,10 +409,38 @@ class ProviderManager
             // The new customer is unverified unless the provider verified the email address.
             if ($emailVerified && $user instanceof Customer) {
                 $user->markEmailAsVerified();
+                $user->saveCustomerGuestOrder();
+            } elseif ($user instanceof Customer) {
+                // Guest data is claimed if the verification link is opened in this browser.
+                RegisterCustomer::rememberRegistrant($user);
             }
         }
 
         return $user;
+    }
+
+    /**
+     * The provider verified the email address of an existing, unverified account.
+     * Whoever registered that account never proved they own the address, so the
+     * credentials they set (password, API tokens, other social sign-ins) are
+     * revoked before the address is verified and guest data is claimed. Otherwise
+     * someone could register with another person's email address and wait for them
+     * to sign in with a social account (pre-registration account takeover).
+     */
+    protected function takeOverUnverifiedCustomer(Customer $customer, Provider $provider): void
+    {
+        $customer->password = str_random(40);
+        $customer->save();
+
+        $customer->revokeSessions();
+
+        Provider::query()
+            ->whereUser($customer)
+            ->whereKeyNot($provider->getKey())
+            ->delete();
+
+        $customer->markEmailAsVerified();
+        $customer->saveCustomerGuestOrder();
     }
 
     protected function resolveUserTypeCallback()

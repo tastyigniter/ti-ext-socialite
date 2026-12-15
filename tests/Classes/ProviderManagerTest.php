@@ -4,6 +4,7 @@ declare(strict_types=1);
 
 namespace Igniter\Socialite\Tests\Classes;
 
+use Igniter\Api\Models\Token;
 use Igniter\Cart\Models\Order;
 use Igniter\Flame\Exception\SystemException;
 use Igniter\Socialite\Classes\BaseProvider;
@@ -12,9 +13,11 @@ use Igniter\Socialite\Models\Provider;
 use Igniter\Socialite\Tests\Fixtures\TestProvider;
 use Igniter\System\Classes\ExtensionManager;
 use Igniter\System\Mail\AnonymousTemplateMailable;
+use Igniter\User\Actions\RegisterCustomer;
 use Igniter\User\Facades\Auth;
 use Igniter\User\Models\Customer;
 use Illuminate\Support\Facades\Event;
+use Illuminate\Support\Facades\Hash;
 use Illuminate\Support\Facades\Mail;
 use Laravel\Socialite\AbstractUser;
 use Laravel\Socialite\Two\User;
@@ -295,6 +298,7 @@ it('creates an unverified customer and sends a verification link when the provid
     Mail::assertQueued(AnonymousTemplateMailable::class, fn($mail): bool => $mail->getTemplateCode() === 'igniter.user::mail.activation'
         && str_starts_with($mail->viewData['account_activation_link'], page_url('account.register').'?code=')
         && hash('sha256', str($mail->viewData['account_activation_link'])->after('?code=')->toString()) === $customer->activation_code);
+    expect(RegisterCustomer::isRegistrant($customer))->toBeTrue();
     Event::assertNotDispatched('igniter.socialite.beforeLogin');
     Event::assertNotDispatched('igniter.socialite.login');
 });
@@ -330,9 +334,17 @@ it('handles provider callback, retrieves user and returns redirect response', fu
 
 it('verifies an unverified existing customer when the provider verified the email', function(): void {
     $customer = Customer::factory()->create([
-        'email' => 'john@example.com', 'email_verified_at' => null, 'is_activated' => true, 'status' => true,
+        'email' => 'john@example.com', 'password' => 'attacker-password',
+        'email_verified_at' => null, 'is_activated' => true, 'status' => true,
     ]);
     $order = Order::factory()->create(['customer_id' => null, 'email' => 'john@example.com']);
+    Token::createToken($customer, 'attacker-device', ['*']);
+    Provider::create([
+        'user_type' => $customer->getMorphClass(),
+        'user_id' => $customer->getKey(),
+        'provider' => 'facebook',
+        'provider_id' => 'attacker-facebook-id',
+    ]);
 
     session()->put('igniter_socialite_redirect', ['/account', '/login']);
     $providerUser = Mockery::mock(AbstractUser::class);
@@ -353,7 +365,66 @@ it('verifies an unverified existing customer when the provider verified the emai
 
     expect($customer->fresh()->hasVerifiedEmail())->toBeTrue()
         ->and($order->fresh()->customer_id)->toBe($customer->getKey())
+        ->and(Auth::customer()?->getKey())->toBe($customer->getKey())
+        ->and(Hash::check('attacker-password', $customer->fresh()->password))->toBeFalse()
+        ->and($customer->tokens()->count())->toBe(0)
+        ->and(Provider::query()->where('provider_id', 'attacker-facebook-id')->exists())->toBeFalse()
+        ->and(Provider::query()->where('provider_id', '1')->value('user_id'))->toBe($customer->getKey());
+});
+
+it('keeps the password of a verified existing customer when signing in with a verified email', function(): void {
+    $customer = Customer::factory()->create([
+        'email' => 'john@example.com', 'password' => 'owner-password',
+        'email_verified_at' => now(), 'is_activated' => true, 'status' => true,
+    ]);
+
+    session()->put('igniter_socialite_redirect', ['/account', '/login']);
+    $providerUser = Mockery::mock(AbstractUser::class);
+    $providerUser->id = 1;
+    $providerUser->token = 'token';
+    $providerUser->shouldReceive('getEmail')->andReturn($customer->email);
+
+    $provider = Mockery::mock(BaseProvider::class)->makePartial();
+    $provider->shouldReceive('handleProviderCallback')->andReturn($providerUser);
+    $provider->shouldReceive('getDriver')->andReturn('google');
+    $provider->shouldReceive('emailIsVerifiedByProvider')->andReturnTrue();
+
+    $providerManager = Mockery::mock(ProviderManager::class)->makePartial();
+    $providerManager->shouldReceive('makeProvider')->andReturn($provider);
+    $providerManager->registerProvider(BaseProvider::class, ['code' => 'test']);
+
+    $providerManager->runEntryPoint('test', 'callback');
+
+    expect(Hash::check('owner-password', $customer->fresh()->password))->toBeTrue()
         ->and(Auth::customer()?->getKey())->toBe($customer->getKey());
+});
+
+it('unlinks social sign-ins when the password of an unverified customer is reset', function(): void {
+    $customer = Customer::factory()->create(['email_verified_at' => null]);
+    Provider::create([
+        'user_type' => $customer->getMorphClass(),
+        'user_id' => $customer->getKey(),
+        'provider' => 'twitter',
+        'provider_id' => 'attacker-twitter-id',
+    ]);
+    $code = $customer->resetPassword();
+
+    expect($customer->fresh()->completeResetPassword($code, 'new-password'))->toBeTrue()
+        ->and(Provider::query()->where('provider_id', 'attacker-twitter-id')->exists())->toBeFalse();
+});
+
+it('keeps social sign-ins when the password of a verified customer is reset', function(): void {
+    $customer = Customer::factory()->create(['email_verified_at' => now()]);
+    Provider::create([
+        'user_type' => $customer->getMorphClass(),
+        'user_id' => $customer->getKey(),
+        'provider' => 'google',
+        'provider_id' => 'owner-google-id',
+    ]);
+    $code = $customer->resetPassword();
+
+    expect($customer->fresh()->completeResetPassword($code, 'new-password'))->toBeTrue()
+        ->and(Provider::query()->where('provider_id', 'owner-google-id')->exists())->toBeTrue();
 });
 
 it('does not sign in to an existing customer when the provider did not verify the email', function(): void {
@@ -484,7 +555,7 @@ it('throws exception when unknown socialite provider is used', function(): void 
     $providerManager->runEntryPoint('unknown', 'auth');
 
     expect(flash()->messages()->first())->level->toBe('danger')
-        ->message->toBe('Unknown socialite provider: .');
+        ->message->toBe('Unknown socialite provider: unknown.');
 });
 
 it('bails when provider user is not in session', function(): void {
