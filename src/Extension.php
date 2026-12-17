@@ -15,7 +15,7 @@ use Igniter\Socialite\Subscribers\SettingsSubscriber;
 use Igniter\System\Classes\BaseExtension;
 use Igniter\User\Models\Customer;
 use Illuminate\Foundation\AliasLoader;
-use Illuminate\Foundation\Http\Middleware\VerifyCsrfToken;
+use Illuminate\Foundation\Http\Middleware\PreventRequestForgery;
 use Illuminate\Support\Facades\Event;
 use Laravel\Socialite\Facades\Socialite;
 use Laravel\Socialite\SocialiteServiceProvider;
@@ -44,7 +44,7 @@ class Extension extends BaseExtension
     #[Override]
     public function boot(): void
     {
-        VerifyCsrfToken::except([
+        PreventRequestForgery::except([
             'igniter/socialite/sign-in-with-apple/callback',
         ]);
 
