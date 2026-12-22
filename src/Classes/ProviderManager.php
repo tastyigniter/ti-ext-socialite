@@ -212,8 +212,8 @@ class ProviderManager
             if ($action === 'auth') {
                 // Only the sign-in link chooses where to return to, and only to a page on this site.
                 // The callback and errors use the stored targets, never the request.
-                $successUrl = safe_redirect_url(request()->get('success'), self::DEFAULT_SUCCESS_URL);
-                $errorUrl = safe_redirect_url(request()->get('error'), self::DEFAULT_ERROR_URL);
+                $successUrl = safe_redirect_url(request()->input('success'), self::DEFAULT_SUCCESS_URL);
+                $errorUrl = safe_redirect_url(request()->input('error'), self::DEFAULT_ERROR_URL);
 
                 session()->put('igniter_socialite_redirect', [$successUrl, $errorUrl]);
 
