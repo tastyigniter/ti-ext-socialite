@@ -35,12 +35,15 @@ abstract class BaseProvider
     {
         $this->settings = Settings::instance();
 
-        Socialite::extend($this->driver, function($app) {
+        $createProvider = function($app) {
             $config = $this->getSetting();
             $config['redirect'] = $this->makeEntryPointUrl('callback');
 
             return $this->buildProvider($config, $app);
-        });
+        };
+
+        // Laravel makes $this its own manager in the function given to extend(), but not in the one it calls
+        Socialite::extend($this->driver, fn($app): mixed => $createProvider($app));
     }
 
     /**
